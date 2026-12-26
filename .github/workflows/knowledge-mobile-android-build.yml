@@ -1,0 +1,453 @@
+name: Knowledge Mobile Android Build & Publish
+
+# 运行位置
+#   本工作流属于「构建仓库」GitHub switchII/build-alinesno-infra-mobile，与同目录的 android-build.yml
+#   （harness 移动端 AIP-Copilot）并列；本文件负责知识库移动端 AIP-Knowledge。
+#   知识库移动端源码不在独立仓库，而在云效 Codeup 的单仓 alinesno-infra-knowledge 里，
+#   子目录 alinesno-infra-knowledge-mobile-app，所以克隆后必须 cd 进该子目录再构建。
+#   本仓 .github/workflows/knowledge-mobile-android-build.yml （以及子工程下的
+#   alinesno-infra-knowledge-mobile-app/.github/workflows/android-build.yml）只是对照副本，
+#   真正执行的是构建仓库 switchII/build-alinesno-infra-mobile 里的同一份文件。
+#
+# 流程
+#   1) 手动触发（或 repository_dispatch）填 ref（分支或 tag，默认 2.0.0-SNAPSHOT）→ 克隆源码仓库并检出该 ref；
+#   2) 门禁：flutter analyze（格式检查与单元测试不跑，测试只在本地/后续流水线跑）；
+#   3) 构建 APK（只出 APK；主流机型覆盖 arm64-v8a + armeabi-v7a，两者合包）：
+#      版本号取 version 输入 → tag（v 前缀）→ pubspec.yaml 的 version（去掉 +build），versionCode 取 run_number；
+#   4) 产物 + latest.json 上传七牛（目录 aip-knowledge-mobile-releases，与 harness 的 aip-mobile-releases
+#      分开，互不覆盖），同时归档到 Actions Artifacts；
+#   5) 输入的是 tag 时在构建仓库创建 draft Release（分支构建不建 Release）。
+#
+# 需要配置的 Secrets（全部复用 android-build.yml 已配置的那套，不新增）
+#   QINIU_ACCESS_KEY / QINIU_SECRET_KEY / QINIU_BUCKET / QINIU_DOMAIN   七牛凭据与域名
+#   MOBILE_GIT_REPOSITORY_USER / MOBILE_GIT_REPOSITORY_PASSWORD         Codeup 账号（与 harness 版共用；
+#                                                                       alinesno-infra-knowledge 对外可读，
+#                                                                       两个都缺时自动匿名克隆）
+#   KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD（可选）
+#   可选覆盖：KNOWLEDGE_MOBILE_GIT_REPOSITORY_URL / _USER / _PASSWORD（不配就用常量地址 + 上面两个共用账号）
+#   Variables: 无。服务地址不靠构建期注入：它来自二维码载荷的 base 或手动输入的配对码，
+#              见 lib/core/config/app_config.dart，所以这里不传 --dart-define=API_BASE_URL。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "要构建的分支或 tag（默认 2.0.0-SNAPSHOT）"
+        required: false
+        default: "2.0.0-SNAPSHOT"
+        type: string
+      version:
+        description: "版本号（留空取 pubspec.yaml 的 version）"
+        required: false
+        default: ""
+        type: string
+  repository_dispatch:
+    types: [trigger-knowledge-mobile-build]
+
+# Release 需要写权限；七牛凭据走 Secrets，不依赖仓库权限
+permissions:
+  contents: write
+  actions: read
+
+# 同一 ref 串行构建，避免并发覆盖七牛上的同名产物
+concurrency:
+  group: knowledge-mobile-android-build-${{ inputs.ref || github.event.client_payload.ref || '2.0.0-SNAPSHOT' }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_DIR: source
+  # 知识库移动端在单仓里的子目录
+  SOURCE_SUBDIR: alinesno-infra-knowledge-mobile-app
+  # 源码仓库（云效 Codeup 单仓）；可用 secrets.KNOWLEDGE_MOBILE_GIT_REPOSITORY_URL 覆盖
+  SOURCE_REPOSITORY_URL: "https://codeup.aliyun.com/alinesno-cloud/alinesno-infrastructure/alinesno-infra-knowledge.git"
+  # 源码仓库没有 .fvmrc 时的兜底 Flutter 版本，与 android-build.yml（harness 版）保持一致；
+  # 钉具体版本而不是 stable：stable 3.50.0 会把 package:flutter/material.dart 标记为 deprecated，
+  # 会把 64 个文件报成 info，而 flutter analyze 默认 --fatal-infos=on，构建直接红 。
+  FLUTTER_VERSION_FALLBACK: "3.47.9"
+  JAVA_VERSION: "17"
+  APP_NAME: AIP-Knowledge
+  # 七牛目录与 harness 版分开：latest.json 各自独立，避免两个 App 互相覆盖版本清单
+  QINIU_DIR: aip-knowledge-mobile-releases
+  QINIU_BUCKET: ${{ secrets.QINIU_BUCKET }}
+  QINIU_DOMAIN: ${{ secrets.QINIU_DOMAIN }}
+  # 手动触发用 inputs.*，repository_dispatch 用 client_payload.*
+  REF_INPUT: ${{ inputs.ref || github.event.client_payload.ref }}
+  VERSION_INPUT: ${{ inputs.version || github.event.client_payload.version }}
+
+jobs:
+  android:
+    name: 拉取知识库源码 → 构建 → 上传七牛
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # 仅在 Secrets 齐备时返回 true，供签名 / 上传步骤判断
+      KEYSTORE_READY: ${{ secrets.KEYSTORE_BASE64 != '' && secrets.ANDROID_KEY_ALIAS != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+      QINIU_READY: ${{ secrets.QINIU_ACCESS_KEY != '' && secrets.QINIU_SECRET_KEY != '' && secrets.QINIU_BUCKET != '' }}
+      BUILD_NUMBER: ${{ github.run_number }}
+
+    steps:
+      - name: 克隆源码仓库并检出指定 ref
+        id: source
+        shell: bash
+        env:
+          # 可选覆盖：知识库专用地址 / 账号；没配就落到常量地址与 harness 版共用的 Codeup 账号
+          KNOWLEDGE_REPOSITORY_URL: ${{ secrets.KNOWLEDGE_MOBILE_GIT_REPOSITORY_URL }}
+          CODEUP_USER: ${{ secrets.KNOWLEDGE_MOBILE_GIT_REPOSITORY_USER || secrets.MOBILE_GIT_REPOSITORY_USER }}
+          CODEUP_PASSWORD: ${{ secrets.KNOWLEDGE_MOBILE_GIT_REPOSITORY_PASSWORD || secrets.MOBILE_GIT_REPOSITORY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          raw="${KNOWLEDGE_REPOSITORY_URL:-$SOURCE_REPOSITORY_URL}"
+          repo="${raw#https://}"
+          repo="${repo#http://}"
+          if [ -n "${CODEUP_USER:-}" ] && [ -n "${CODEUP_PASSWORD:-}" ]; then
+            repo_url="https://${CODEUP_USER}:${CODEUP_PASSWORD}@${repo}"
+          else
+            repo_url="https://${repo}"
+            echo "::notice::未配置 Codeup 账号 Secrets，按公开仓库匿名克隆"
+          fi
+
+          rm -rf "$SOURCE_DIR"
+          git clone "$repo_url" "$SOURCE_DIR"
+          cd "$SOURCE_DIR"
+
+          echo "===> 拉取 tags 与远端分支..."
+          git fetch --tags --force
+
+          selected="${REF_INPUT:-2.0.0-SNAPSHOT}"
+          if git rev-parse -q --verify "refs/tags/${selected}" >/dev/null; then
+            ref_kind="tag"
+            echo "===> 使用输入的 tag：$selected"
+            git checkout --detach "$selected"
+          elif git rev-parse -q --verify "refs/remotes/origin/${selected}" >/dev/null; then
+            ref_kind="branch"
+            echo "===> 使用输入的分支：$selected"
+            git checkout -B "$selected" "origin/$selected"
+          else
+            echo "::error::源码仓库中不存在分支或 tag：$selected"
+            echo "---- 最近 20 个 tag ----"
+            git tag --sort=-creatordate | head -20 || true
+            echo "---- 远端分支 ----"
+            git branch -r | head -20 || true
+            exit 1
+          fi
+
+          if [ ! -d "$SOURCE_SUBDIR" ]; then
+            echo "::error::源码仓库中未找到移动端子目录：$SOURCE_SUBDIR"
+            exit 1
+          fi
+
+          # 版本号优先级：version 输入 > tag（v 前缀去 v）> pubspec.yaml 的 version（去掉 +build）
+          pub_version="$(grep -m1 '^version:' "${SOURCE_SUBDIR}/pubspec.yaml" | awk '{print $2}' | cut -d+ -f1 || true)"
+          version="${VERSION_INPUT:-}"
+          if [ "$ref_kind" = "tag" ]; then
+            case "$selected" in
+              v*) version="${selected#v}" ;;
+            esac
+          fi
+          if [ -z "$version" ]; then version="$pub_version"; fi
+          # tag 里带 / 或空格会污染产物名与七牛 key，统一换成 -
+          version="${version//\//-}"
+          version="${version// /-}"
+          if [ -z "$version" ]; then
+            echo "::error::无法解析版本号（version 输入为空且 pubspec.yaml 未声明 version）"
+            exit 1
+          fi
+          commit="$(git rev-parse --short HEAD)"
+
+          {
+            echo "REF_KIND=$ref_kind"
+            echo "SELECTED_REF=$selected"
+            echo "VERSION=$version"
+            echo "SOURCE_COMMIT=$commit"
+          } >> "$GITHUB_ENV"
+          {
+            echo "ref=$selected"
+            echo "ref_kind=$ref_kind"
+            echo "version=$version"
+            echo "commit=$commit"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "===> 构建来源：ref=$selected（$ref_kind） version=$version commit=$commit"
+          git log -1 --stat
+
+          echo "pubspec version=${pub_version:-unknown}（APK 实际版本以本次解析结果 ${version} 为准）"
+          echo "::notice::ref $selected → versionName=$version versionCode=$BUILD_NUMBER"
+
+      - name: 解析 Flutter 版本
+        id: flutter
+        shell: bash
+        working-directory: ${{ env.SOURCE_DIR }}/${{ env.SOURCE_SUBDIR }}
+        run: |
+          set -euo pipefail
+          ver=""
+          if [ -f .fvmrc ]; then
+            ver=$(python3 -c "import json;print(json.load(open('.fvmrc')).get('flutter',''))" 2>/dev/null || true)
+          elif [ -f .fvm/fvm_config.json ]; then
+            ver=$(python3 -c "import json;print(json.load(open('.fvm/fvm_config.json')).get('flutterSdkVersion',''))" 2>/dev/null || true)
+          fi
+          ver="${ver%% *}"
+          if [ -z "$ver" ]; then ver="$FLUTTER_VERSION_FALLBACK"; fi
+
+          # flutter-action 的 flutter-version 只认具体版本号：传 'stable' 会报
+          # "Unable to determine Flutter version for channel: stable version: stable"。
+          # 所以通道名交给 channel，flutter-version 留空（留空即用 channel 最新版 ）。
+          case "$ver" in
+            stable|beta|dev|master)
+              channel="$ver"
+              ver=""
+              ;;
+            *)
+              channel="stable"
+              ;;
+          esac
+
+          echo "FLUTTER_VERSION=$ver" >> "$GITHUB_ENV"
+          echo "FLUTTER_CHANNEL=$channel" >> "$GITHUB_ENV"
+          echo "FLUTTER_SDK_LABEL=${ver:-$channel 通道最新版}" >> "$GITHUB_ENV"
+          echo "本次构建使用 Flutter：${ver:-$channel 通道最新版}"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ env.FLUTTER_CHANNEL }}
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+          pub-cache: true
+
+      - name: 缓存 Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-knowledge-${{ hashFiles('source/alinesno-infra-knowledge-mobile-app/android/gradle/wrapper/gradle-wrapper.properties', 'source/alinesno-infra-knowledge-mobile-app/android/**/*.gradle.kts', 'source/alinesno-infra-knowledge-mobile-app/android/gradle.properties') }}
+          restore-keys: gradle-${{ runner.os }}-knowledge-
+
+      - name: flutter pub get
+        working-directory: ${{ env.SOURCE_DIR }}/${{ env.SOURCE_SUBDIR }}
+        run: flutter pub get
+
+      - name: 代码生成（仅在 build_runner 为真实依赖时执行）
+        working-directory: ${{ env.SOURCE_DIR }}/${{ env.SOURCE_SUBDIR }}
+        run: |
+          set -euo pipefail
+          # 判据不能用 `grep build_runner pubspec.yaml`：pubspec 的注释里也写着
+          # "项目无 build_runner 基线"（sqflite 那段），注释命中后 dart 找不到包，
+          # 会以 "Could not find package `build_runner`" 退出 255 把构建打红。
+          # 改成同时看两处：pubspec 里以依赖键形式声明（行首空白后紧跟 build_runner:，
+          # 注释行以 # 开头不会命中），且 pub get 后确实解析进 package_config.json。
+          if grep -Eq '^[[:space:]]+build_runner:' pubspec.yaml \
+             && grep -q '"name": "build_runner"' .dart_tool/package_config.json; then
+            dart run build_runner build --delete-conflicting-outputs
+          else
+            echo "未使用 build_runner（无声明或未解析），跳过代码生成"
+          fi
+
+      - name: 静态分析
+        working-directory: ${{ env.SOURCE_DIR }}/${{ env.SOURCE_SUBDIR }}
+        run: flutter analyze
+
+      - name: 格式检查（仅提示，不阻塞构建）
+        working-directory: ${{ env.SOURCE_DIR }}/${{ env.SOURCE_SUBDIR }}
+        run: |
+          set -euo pipefail
+          # 源码仓库当前尚未按 Dart 3.13 的格式化风格整理（一次 dart format . 会改上百个文件），
+          # 所以这里只报告不失败；整理完成后把这一步改成 --set-exit-if-changed 即可变成硬门禁。
+          report="$(dart format --output=none --show=changed . || true)"
+          echo "$report" | tail -20
+          changed=$(echo "$report" | grep -c '^Changed ' || true)
+          if [ "$changed" -gt 0 ]; then
+            echo "::warning::有 $changed 个文件不符合 dart format，建议在源码仓库执行 dart format ."
+          else
+            echo "格式检查通过"
+          fi
+
+      - name: 写入发布签名配置
+        if: env.KEYSTORE_READY == 'true'
+        working-directory: ${{ env.SOURCE_DIR }}/${{ env.SOURCE_SUBDIR }}
+        run: |
+          set -euo pipefail
+          mkdir -p android/keystores
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > android/keystores/release.jks
+          key_password="${{ secrets.ANDROID_KEY_PASSWORD }}"
+          if [ -z "$key_password" ]; then key_password="${{ secrets.ANDROID_KEYSTORE_PASSWORD }}"; fi
+          cat > android/key.properties <<EOF
+          storePassword=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          keyPassword=${key_password}
+          keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}
+          storeFile=../keystores/release.jks
+          EOF
+          chmod 600 android/keystores/release.jks android/key.properties
+          echo "已写入 android/key.properties（文件与 *.jks 均被 .gitignore 忽略）"
+
+      - name: 签名检查
+        if: env.KEYSTORE_READY != 'true'
+        run: echo "::warning::未配置签名 Secrets，本次产物使用 debug 签名，不能作为对外发布包"
+
+      - name: 构建 APK（arm64-v8a + armeabi-v7a 合包）
+        working-directory: ${{ env.SOURCE_DIR }}/${{ env.SOURCE_SUBDIR }}
+        run: |
+          set -euo pipefail
+          # 只出 APK：主流机型就是 arm64-v8a，armeabi-v7a 兜住老机器；
+          # x86_64 只用于模拟器，不进发布包，避免无谓增大体积。
+          # 知识库移动端未配置 productFlavors，所以不带 --flavor。
+          flutter build apk --release \
+            --target-platform android-arm64,android-arm \
+            --build-name="${VERSION}" --build-number="${BUILD_NUMBER}"
+
+      - name: 归集产物并统一命名
+        working-directory: ${{ env.SOURCE_DIR }}/${{ env.SOURCE_SUBDIR }}
+        run: |
+          set -euo pipefail
+          dest="${{ github.workspace }}/dist/android"
+          mkdir -p "$dest"
+          shopt -s nullglob
+          # app-release.apk → AIP-Knowledge-<version>.apk
+          apks=(build/app/outputs/flutter-apk/*.apk)
+          if [ "${#apks[@]}" -eq 0 ]; then
+            echo "::error::未找到 APK 产物"
+            exit 1
+          fi
+          cp -f "${apks[0]}" "$dest/${APP_NAME}-${VERSION}.apk"
+          echo "---- 产物清单 ----"
+          ls -lh "$dest"
+
+      - name: 上传产物到 Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-${{ env.VERSION }}-run-${{ github.run_number }}
+          path: dist/android/**
+          retention-days: 30
+          if-no-files-found: error
+
+      # ===================== 七牛云上传（对齐 android-build.yml 的 qshell 做法） =====================
+      - name: 安装 qshell
+        if: env.QINIU_READY == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/qshell"
+          curl -fsSL "https://github.com/qiniu/qshell/releases/download/v2.18.0/qshell-v2.18.0-linux-amd64.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/qshell"
+          qshell_bin="$(find "$RUNNER_TEMP/qshell" -type f -name qshell | head -1)"
+          if [ -z "$qshell_bin" ]; then
+            echo "::error::qshell 解压后未找到可执行文件"
+            ls -R "$RUNNER_TEMP/qshell"
+            exit 1
+          fi
+          chmod +x "$qshell_bin"
+          echo "$(dirname "$qshell_bin")" >> "$GITHUB_PATH"
+          "$qshell_bin" version
+
+      - name: 未配置七牛 Secrets 的提示
+        if: env.QINIU_READY != 'true'
+        run: echo "::warning::未配置 QINIU_ACCESS_KEY / QINIU_SECRET_KEY / QINIU_BUCKET，跳过七牛上传，产物仅归档在 Actions Artifacts"
+
+      - name: 上传产物到七牛并更新 latest.json
+        if: env.QINIU_READY == 'true'
+        shell: bash
+        env:
+          QINIU_ACCESS_KEY: ${{ secrets.QINIU_ACCESS_KEY }}
+          QINIU_SECRET_KEY: ${{ secrets.QINIU_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          # qshell account 每个 runner 只能执行一次（第二次会报
+          # "Account Name: github-action already exist in local db"），
+          # 所以账号初始化与 APK / latest.json 上传都放在同一步里。
+          qshell account "$QINIU_ACCESS_KEY" "$QINIU_SECRET_KEY" "github-action"
+
+          dist="${{ github.workspace }}/dist/android"
+          shopt -s nullglob
+          files=("$dist"/*)
+          apks=("$dist"/*.apk)
+          if [ "${#files[@]}" -eq 0 ] || [ "${#apks[@]}" -eq 0 ]; then
+            echo "::error::没有可上传的产物"
+            exit 1
+          fi
+
+          for f in "${files[@]}"; do
+            key="${QINIU_DIR}/$(basename "$f")"
+            qshell rput --overwrite "$QINIU_BUCKET" "$key" "$f"
+            echo "✅ 上传成功：https://${QINIU_DOMAIN}/${key}"
+          done
+
+          # ---- latest.json：最新版本信息，供分发页 / 检查更新读取 ----
+          apk="${apks[0]}"
+          name="$(basename "$apk")"
+          url="https://${QINIU_DOMAIN}/${QINIU_DIR}/${name}"
+          size="$(stat -c%s "$apk")"
+          sha256="$(sha256sum "$apk" | cut -d' ' -f1)"
+
+          # 与 cowork-desk 的 latest.json 同构：version / notes / pub_date + platforms.<平台>。
+          # 先读回旧文件再合并，避免把以后新增的平台（如 ios）条目盖掉。
+          if curl -sf -o existing_latest.json "https://${QINIU_DOMAIN}/${QINIU_DIR}/latest.json" \
+             && jq empty existing_latest.json 2>/dev/null; then
+            base="$(cat existing_latest.json)"
+          else
+            base='{}'
+          fi
+
+          echo "$base" | jq \
+            --arg v "${VERSION}" \
+            --arg notes "${APP_NAME} ${VERSION}" \
+            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg url "$url" \
+            --argjson size "$size" \
+            --arg sha "$sha256" \
+            '.version = $v | .notes = $notes | .pub_date = $pub_date
+             | (.platforms // {}) as $p
+             | .platforms = ($p + {
+                 android: {
+                   url: $url,
+                   size: $size,
+                   sha256: $sha,
+                   abis: ["arm64-v8a", "armeabi-v7a"]
+                 }
+               })' > latest.json
+
+          echo "📄 latest.json:"
+          cat latest.json
+          qshell rput --overwrite "$QINIU_BUCKET" "${QINIU_DIR}/latest.json" "$(pwd)/latest.json"
+          echo "✅ latest.json：https://${QINIU_DOMAIN}/${QINIU_DIR}/latest.json"
+
+      # ======================================================================================
+
+      - name: 构建结果摘要
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Android 构建结果（AIP-Knowledge）"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 源码 ref | \`${SELECTED_REF:-未解析}\`（${REF_KIND:-未知}） |"
+            echo "| 版本 | \`${VERSION:-未知}\`（versionCode \`${BUILD_NUMBER}\`） |"
+            echo "| Flutter | \`${FLUTTER_SDK_LABEL:-未知}\` |"
+            echo "| 发布签名 | $([ -f "${SOURCE_DIR}/${SOURCE_SUBDIR}/android/keystores/release.jks" ] && echo '已注入' || echo '未配置，debug 签名') |"
+            echo "| 七牛上传 | $([ "${QINIU_READY:-false}" = "true" ] && echo "已 开启（\`${QINIU_DIR}/\`）" || echo '未配置 Secrets，已跳过') |"
+            echo "| 版本清单 | $([ "${QINIU_READY:-false}" = "true" ] && echo "https://${QINIU_DOMAIN}/${QINIU_DIR}/latest.json" || echo '未上传') |"
+            echo "| 触发 | \`${GITHUB_EVENT_NAME}\` / Run #${{ github.run_number }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -d "${{ github.workspace }}/dist" ]; then
+            {
+              echo ""
+              echo "### 产物"
+              find "${{ github.workspace }}/dist" -type f -exec ls -l {} \; | awk '{printf "- `%s`（%.1f MB）\n", $9, $5/1048576}'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: 创建 Release（draft）
+        if: env.REF_KIND == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.SELECTED_REF }}
+          name: ${{ env.APP_NAME }} ${{ env.VERSION }} (Android)
+          draft: true
+          files: |
+            dist/android/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
